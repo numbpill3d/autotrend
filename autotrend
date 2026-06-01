@@ -1,0 +1,510 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "rich>=13.7",
+#   "typer>=0.12",
+#   "edge-tts>=6.1",
+# ]
+# ///
+"""autotrend — AI-driven YouTube video assembler."""
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Optional
+
+import edge_tts
+import typer
+from rich import box
+from rich.align import Align
+from rich.console import Console
+from rich.live import Live
+from rich.panel import Panel
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TaskProgressColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
+from rich.rule import Rule
+from rich.table import Table
+from rich.text import Text
+from rich.theme import Theme
+
+# ── theme ────────────────────────────────────────────────────────────────────
+
+THEME = Theme({
+    "accent":          "bold red",
+    "dim":             "dim white",
+    "label":           "bold white",
+    "ok":              "bold green",
+    "warn":            "bold yellow",
+    "err":             "bold red",
+    "progress.data.speed": "red",
+    "bar.back":        "grey11",
+    "bar.complete":    "red",
+    "bar.finished":    "bright_red",
+    "bar.pulse":       "red",
+    "progress.elapsed": "dim white",
+    "progress.remaining": "dim white",
+})
+
+console = Console(theme=THEME, highlight=False)
+
+# ── banner ────────────────────────────────────────────────────────────────────
+
+BANNER = (
+    "  ██████╗ ██╗   ██╗████████╗ ██████╗ ████████╗██████╗ ███████╗███╗  ██╗██████╗ \n"
+    " ██╔══██╗██║   ██║╚══██╔══╝██╔═══██╗╚══██╔══╝██╔══██╗██╔════╝████╗ ██║██╔══██╗\n"
+    " ███████║██║   ██║   ██║   ██║   ██║   ██║   ██████╔╝█████╗  ██╔██╗██║██║  ██║\n"
+    " ██╔══██║██║   ██║   ██║   ██║   ██║   ██║   ██╔══██╗██╔══╝  ██║╚████║██║  ██║\n"
+    " ██║  ██║╚██████╔╝   ██║   ╚██████╔╝   ██║   ██║  ██║███████╗██║ ╚███║██████╔╝\n"
+    " ╚═╝  ╚═╝ ╚═════╝    ╚═╝    ╚═════╝    ╚═╝   ╚═╝  ╚═╝╚══════╝╚═╝  ╚══╝╚═════╝"
+)
+
+def show_banner():
+    console.print()
+    console.print(Text(BANNER, style="bold red"))
+    console.print(Align.center(Text("video automation engine  ·  v1.0.0", style="dim")))
+    console.print()
+
+
+# ── progress bar factory ─────────────────────────────────────────────────────
+
+def make_progress(**kwargs) -> Progress:
+    return Progress(
+        SpinnerColumn(spinner_name="dots", style="bold red"),
+        TextColumn("[label]{task.description}[/label]", justify="left"),
+        BarColumn(bar_width=36, style="bar.back", complete_style="bar.complete", finished_style="bar.finished", pulse_style="bar.pulse"),
+        TaskProgressColumn(style="bold red"),
+        MofNCompleteColumn(style="dim"),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+        console=console,
+        **kwargs,
+    )
+
+
+def stage_header(label: str, icon: str = "▸"):
+    console.print()
+    console.rule(f"[bold red]{icon} {label}[/bold red]", style="red")
+
+
+def stat_panel(title: str, rows: list[tuple[str, str]]):
+    t = Table.grid(padding=(0, 2))
+    t.add_column(style="dim", justify="right")
+    t.add_column(style="bold white")
+    for k, v in rows:
+        t.add_row(k, v)
+    console.print(Panel(t, title=f"[bold red]{title}[/bold red]", border_style="red", padding=(0, 1)))
+
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+IMAGE_EXT  = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".gif"}
+VIDEO_EXT  = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".flv"}
+AUDIO_EXT  = {".mp3", ".wav", ".ogg", ".aac", ".flac", ".m4a"}
+
+
+def run(cmd: list, **kwargs) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+
+
+def ffprobe_duration(path: Path) -> float:
+    r = run([
+        "ffprobe", "-v", "quiet", "-print_format", "json",
+        "-show_entries", "format=duration", str(path)
+    ])
+    try:
+        return float(json.loads(r.stdout)["format"]["duration"])
+    except Exception:
+        return 0.0
+
+
+def fmt_duration(secs: float) -> str:
+    m = int(secs // 60)
+    s = int(secs % 60)
+    return f"{m}:{s:02d}"
+
+
+def scan_media(folder: Path) -> tuple[list[Path], list[Path]]:
+    images, videos = [], []
+    for f in sorted(folder.iterdir()):
+        ext = f.suffix.lower()
+        if ext in IMAGE_EXT:
+            images.append(f)
+        elif ext in VIDEO_EXT:
+            videos.append(f)
+    return images, videos
+
+
+def segment_script(text: str, min_chars: int = 80, max_chars: int = 600) -> list[str]:
+    """Split script into voiceable segments by paragraph, merging short ones."""
+    raw = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    segments: list[str] = []
+    buf = ""
+    for para in raw:
+        if len(para) > max_chars:
+            # split long paragraph at sentence boundaries
+            sentences = re.split(r"(?<=[.!?])\s+", para)
+            chunk = ""
+            for s in sentences:
+                if len(chunk) + len(s) > max_chars and chunk:
+                    segments.append(chunk.strip())
+                    chunk = s
+                else:
+                    chunk = (chunk + " " + s).strip()
+            if chunk:
+                segments.append(chunk.strip())
+        elif len(buf) + len(para) < min_chars:
+            buf = (buf + " " + para).strip()
+        else:
+            if buf:
+                segments.append(buf)
+            buf = para
+    if buf:
+        segments.append(buf)
+    return [s for s in segments if s]
+
+
+# ── tts ───────────────────────────────────────────────────────────────────────
+
+async def _tts_one(text: str, voice: str, out: Path):
+    comm = edge_tts.Communicate(text, voice)
+    await comm.save(str(out))
+
+
+async def generate_all_tts(segments: list[str], voice: str, tmpdir: Path, progress: Progress, task_id) -> list[Path]:
+    files = []
+    for i, seg in enumerate(segments):
+        out = tmpdir / f"tts_{i:03d}.mp3"
+        await _tts_one(seg, voice, out)
+        files.append(out)
+        progress.update(task_id, advance=1)
+    return files
+
+
+# ── video segment building ────────────────────────────────────────────────────
+
+VF_NORMALIZE = (
+    "scale=1920:1080:force_original_aspect_ratio=decrease,"
+    "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,"
+    "fps=30,format=yuv420p"
+)
+
+ENCODE_V = ["-c:v", "libx264", "-crf", "20", "-preset", "fast", "-pix_fmt", "yuv420p"]
+ENCODE_A = ["-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"]
+
+
+def make_segment(
+    media: Path,
+    audio: Path,
+    duration: float,
+    tmpdir: Path,
+    idx: int,
+    ken_burns: bool = False,
+) -> Path:
+    """Produce a single normalized mp4 clip: media trimmed/looped to audio duration."""
+    video_raw = tmpdir / f"vid_raw_{idx:03d}.mp4"
+    out       = tmpdir / f"seg_{idx:03d}.mp4"
+    ext = media.suffix.lower()
+
+    if ext in IMAGE_EXT:
+        if ken_burns:
+            frames = int(duration * 30)
+            vf = (
+                f"scale=3840:2160:force_original_aspect_ratio=increase,"
+                f"zoompan=z='min(zoom+0.0008,1.3)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)',"
+                f"scale=1920:1080,fps=30,format=yuv420p"
+            )
+        else:
+            vf = VF_NORMALIZE
+        run([
+            "ffmpeg", "-y", "-loop", "1", "-i", str(media),
+            "-vf", vf,
+            "-t", str(duration + 0.1),
+            *ENCODE_V, video_raw
+        ], check=True)
+    else:
+        media_dur = ffprobe_duration(media)
+        if media_dur >= duration:
+            run([
+                "ffmpeg", "-y", "-i", str(media),
+                "-t", str(duration + 0.1),
+                "-vf", VF_NORMALIZE, "-an",
+                *ENCODE_V, video_raw
+            ], check=True)
+        else:
+            # loop the video
+            loops = int(duration / max(media_dur, 0.1)) + 2
+            run([
+                "ffmpeg", "-y", "-stream_loop", str(loops), "-i", str(media),
+                "-t", str(duration + 0.1),
+                "-vf", VF_NORMALIZE, "-an",
+                *ENCODE_V, video_raw
+            ], check=True)
+
+    # merge video + TTS audio
+    run([
+        "ffmpeg", "-y",
+        "-i", str(video_raw),
+        "-i", str(audio),
+        "-map", "0:v", "-map", "1:a",
+        "-t", str(duration),
+        "-c:v", "copy",
+        *ENCODE_A,
+        out
+    ], check=True)
+    return out
+
+
+# ── assembly ──────────────────────────────────────────────────────────────────
+
+def assemble_segments(segs: list[Path], tmpdir: Path) -> Path:
+    concat_list = tmpdir / "concat.txt"
+    concat_list.write_text("".join(f"file '{str(s)}'\n" for s in segs))
+    joined = tmpdir / "joined.mp4"
+    run([
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+        "-i", str(concat_list),
+        "-c", "copy", str(joined)
+    ], check=True)
+    return joined
+
+
+def mix_music(video: Path, music: Path, vol: float, tmpdir: Path) -> Path:
+    out = tmpdir / "with_music.mp4"
+    run([
+        "ffmpeg", "-y",
+        "-i", str(video),
+        "-i", str(music),
+        "-filter_complex",
+        f"[1:a]volume={vol},aloop=loop=-1:size=2e9[m];[0:a][m]amix=inputs=2:duration=first:dropout_transition=3[a]",
+        "-map", "0:v", "-map", "[a]",
+        "-c:v", "copy",
+        *ENCODE_A,
+        str(out)
+    ], check=True)
+    return out
+
+
+def add_silence_pad(audio: Path, pad_secs: float, out: Path):
+    run([
+        "ffmpeg", "-y", "-i", str(audio),
+        "-af", f"apad=pad_dur={pad_secs}",
+        "-c:a", "libmp3lame", "-q:a", "2", str(out)
+    ], check=True)
+
+
+# ── main ──────────────────────────────────────────────────────────────────────
+
+app = typer.Typer(add_completion=False, rich_markup_mode="rich")
+
+@app.command()
+def main(
+    media_dir:  Path           = typer.Argument(...,  help="folder of videos/images"),
+    script_file: Path          = typer.Argument(...,  help="text file with TTS script"),
+    output:     Path           = typer.Option(Path("autotrend_output.mp4"), "-o", "--output", help="output file"),
+    voice:      str            = typer.Option("en-US-AriaNeural",            "-v", "--voice",  help="edge-tts voice name"),
+    music:      Optional[Path] = typer.Option(None,                          "-m", "--music",  help="background music file"),
+    music_vol:  float          = typer.Option(0.12,                          "--music-vol",    help="background music volume (0–1)"),
+    min_dur:    float          = typer.Option(300.0,                         "--min-dur",      help="minimum output duration in seconds"),
+    max_dur:    float          = typer.Option(600.0,                         "--max-dur",      help="maximum output duration in seconds"),
+    ken_burns:  bool           = typer.Option(False,                         "--ken-burns",    help="apply Ken Burns zoom effect to images"),
+    preview:    bool           = typer.Option(False,                         "--preview",      help="plan only, don't render"),
+    keep_tmp:   bool           = typer.Option(False,                         "--keep-tmp",     help="keep temp files after render"),
+):
+    show_banner()
+
+    # ── validation ────────────────────────────────────────────────────────────
+    errors = []
+    if not media_dir.is_dir():
+        errors.append(f"media-dir not found: {media_dir}")
+    if not script_file.is_file():
+        errors.append(f"script not found: {script_file}")
+    if music and not music.is_file():
+        errors.append(f"music file not found: {music}")
+    if errors:
+        for e in errors:
+            console.print(f"[err]✗ {e}[/err]")
+        raise typer.Exit(1)
+
+    for tool in ("ffmpeg", "ffprobe"):
+        if not shutil.which(tool):
+            console.print(f"[err]✗ {tool} not found in PATH[/err]")
+            raise typer.Exit(1)
+
+    # ── stage 1: scan ─────────────────────────────────────────────────────────
+    stage_header("SCAN  ·  inventorying media")
+    images, videos = scan_media(media_dir)
+    all_media = videos + images  # prefer videos
+    if not all_media:
+        console.print("[err]✗ no supported media files found in folder[/err]")
+        raise typer.Exit(1)
+
+    media_table = Table(
+        box=box.SIMPLE_HEAD, show_header=True,
+        header_style="bold red", border_style="dim",
+        title_style="bold white", padding=(0, 1)
+    )
+    media_table.add_column("#",     style="dim",        width=4)
+    media_table.add_column("file",  style="bold white")
+    media_table.add_column("type",  style="dim",        width=7)
+    media_table.add_column("size",  style="dim",        justify="right", width=9)
+    for i, f in enumerate(all_media):
+        ftype = "video" if f.suffix.lower() in VIDEO_EXT else "image"
+        sz = f.stat().st_size
+        sz_s = f"{sz/1024/1024:.1f} MB" if sz > 1024*1024 else f"{sz//1024} KB"
+        media_table.add_row(str(i+1), f.name, ftype, sz_s)
+    console.print(media_table)
+
+    # ── stage 2: parse script ─────────────────────────────────────────────────
+    stage_header("PARSE  ·  segmenting script")
+    raw_text = script_file.read_text(encoding="utf-8")
+    segments = segment_script(raw_text)
+    if not segments:
+        console.print("[err]✗ script produced no segments[/err]")
+        raise typer.Exit(1)
+
+    seg_table = Table(
+        box=box.SIMPLE_HEAD, show_header=True,
+        header_style="bold red", border_style="dim", padding=(0, 1)
+    )
+    seg_table.add_column("#",       style="dim",       width=4)
+    seg_table.add_column("media",   style="dim",       width=24)
+    seg_table.add_column("preview", style="bold white")
+    seg_table.add_column("chars",   style="dim",       justify="right", width=6)
+    for i, seg in enumerate(segments):
+        mf = all_media[i % len(all_media)]
+        preview_text = seg[:72].replace("\n", " ") + ("…" if len(seg) > 72 else "")
+        seg_table.add_row(str(i+1), mf.name, preview_text, str(len(seg)))
+    console.print(seg_table)
+
+    if preview:
+        stat_panel("PLAN SUMMARY", [
+            ("segments",    str(len(segments))),
+            ("media files", str(len(all_media))),
+            ("voice",       voice),
+            ("output",      str(output)),
+        ])
+        console.print("[dim]preview mode — no render[/dim]\n")
+        return
+
+    # ── stage 3: TTS synthesis ────────────────────────────────────────────────
+    stage_header("SYNTH  ·  generating TTS audio")
+    tmpdir = Path(tempfile.mkdtemp(prefix="autotrend_"))
+    tts_files: list[Path] = []
+    try:
+        with make_progress() as prog:
+            task = prog.add_task(f"synthesizing  ({voice})", total=len(segments))
+            tts_files = asyncio.run(generate_all_tts(segments, voice, tmpdir, prog, task))
+
+        total_tts_dur = sum(ffprobe_duration(f) for f in tts_files)
+        console.print(f"[dim]  synthesized {len(tts_files)} segments · total TTS: {fmt_duration(total_tts_dur)}[/dim]")
+
+        # ── duration targeting ────────────────────────────────────────────────
+        if total_tts_dur < min_dur:
+            stage_header("PACE  ·  padding to hit duration target")
+            pad_per_seg = (min_dur - total_tts_dur) / len(tts_files)
+            padded = []
+            with make_progress() as prog:
+                task = prog.add_task("adding inter-segment pauses", total=len(tts_files))
+                for i, f in enumerate(tts_files):
+                    out = tmpdir / f"tts_{i:03d}_padded.mp3"
+                    add_silence_pad(f, pad_per_seg, out)
+                    padded.append(out)
+                    prog.update(task, advance=1)
+            tts_files = padded
+            total_tts_dur = sum(ffprobe_duration(f) for f in tts_files)
+            console.print(f"[dim]  adjusted total: {fmt_duration(total_tts_dur)}[/dim]")
+
+        if total_tts_dur > max_dur:
+            console.print(f"[warn]  ⚠ script TTS is {fmt_duration(total_tts_dur)}, exceeding {fmt_duration(max_dur)} target[/warn]")
+            console.print(f"[dim]  proceeding — trim manually if needed[/dim]")
+
+        # ── stage 4: render segments ──────────────────────────────────────────
+        stage_header("RENDER  ·  building video segments")
+        seg_files: list[Path] = []
+        render_errors: list[str] = []
+        with make_progress() as prog:
+            task = prog.add_task("rendering segments", total=len(segments))
+            for i, (seg_text, tts_f) in enumerate(zip(segments, tts_files)):
+                mf   = all_media[i % len(all_media)]
+                dur  = ffprobe_duration(tts_f)
+                prog.update(task, description=f"rendering {i+1}/{len(segments)}  [{mf.name[:24]}]")
+                try:
+                    out = make_segment(mf, tts_f, dur, tmpdir, i, ken_burns=ken_burns)
+                    seg_files.append(out)
+                except subprocess.CalledProcessError as e:
+                    render_errors.append(f"seg {i+1}: ffmpeg error")
+                    console.print(f"[err]  ✗ segment {i+1} failed, skipping[/err]")
+                prog.update(task, advance=1)
+
+        if not seg_files:
+            console.print("[err]✗ all segments failed to render[/err]")
+            raise typer.Exit(1)
+        if render_errors:
+            console.print(f"[warn]  ⚠ {len(render_errors)} segment(s) skipped[/warn]")
+
+        # ── stage 5: assemble ─────────────────────────────────────────────────
+        stage_header("ASSEMBLE  ·  joining segments")
+        with make_progress() as prog:
+            task = prog.add_task("concatenating clips", total=1)
+            joined = assemble_segments(seg_files, tmpdir)
+            prog.update(task, advance=1)
+        console.print(f"[dim]  joined {len(seg_files)} segments[/dim]")
+
+        # ── stage 6: music mix ────────────────────────────────────────────────
+        final = joined
+        if music:
+            stage_header("MIX  ·  adding background music")
+            with make_progress() as prog:
+                task = prog.add_task(f"mixing music  (vol={music_vol})", total=1)
+                final = mix_music(joined, music, music_vol, tmpdir)
+                prog.update(task, advance=1)
+
+        # ── stage 7: export ───────────────────────────────────────────────────
+        stage_header("EXPORT  ·  finalizing output")
+        with make_progress() as prog:
+            task = prog.add_task(f"writing → {output.name}", total=1)
+            shutil.copy2(str(final), str(output))
+            prog.update(task, advance=1)
+
+        final_dur = ffprobe_duration(output)
+        out_size  = output.stat().st_size / 1024 / 1024
+
+        console.print()
+        stat_panel("OUTPUT", [
+            ("file",        str(output)),
+            ("duration",    fmt_duration(final_dur)),
+            ("size",        f"{out_size:.1f} MB"),
+            ("segments",    str(len(seg_files))),
+            ("resolution",  "1920×1080"),
+            ("voice",       voice),
+            ("music",       str(music.name) if music else "—"),
+        ])
+        console.print()
+        console.print(Align.center(Text("done", style="bold red")))
+        console.print()
+
+    finally:
+        if not keep_tmp:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        else:
+            console.print(f"[dim]  temp files kept at: {tmpdir}[/dim]")
+
+
+if __name__ == "__main__":
+    app()
