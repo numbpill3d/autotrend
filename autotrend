@@ -150,13 +150,28 @@ def scan_media(folder: Path) -> tuple[list[Path], list[Path]]:
     return images, videos
 
 
+def _char_len(s: str) -> int:
+    """Count visible characters (grapheme-aware, treats emoji as 1)."""
+    try:
+        import unicodedata
+        # fast approximation: count non-combining characters
+        count = 0
+        for c in s:
+            cat = unicodedata.category(c)
+            if not cat.startswith("M"):  # skip combining marks
+                count += 1
+        return max(count, 1)
+    except Exception:
+        return len(s)
+
+
 def segment_script(text: str, min_chars: int = 80, max_chars: int = 600) -> list[str]:
     """Split script into voiceable segments by paragraph, merging short ones."""
     raw = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
     segments: list[str] = []
     buf = ""
     for para in raw:
-        if len(para) > max_chars:
+        if _char_len(para) > max_chars:
             # split long paragraph at sentence boundaries
             sentences = re.split(r"(?<=[.!?])\s+", para)
             chunk = ""
@@ -274,7 +289,11 @@ def make_segment(
 
 def assemble_segments(segs: list[Path], tmpdir: Path) -> Path:
     concat_list = tmpdir / "concat.txt"
-    concat_list.write_text("".join(f"file '{str(s)}'\n" for s in segs))
+    # escape single quotes in filenames for the concat demuxer
+    concat_list.write_text("".join(
+        f"file '{str(s).replace(chr(39), chr(39) + '\\\\' + chr(39) + chr(39))}'\n"
+        for s in segs
+    ))
     joined = tmpdir / "joined.mp4"
     run([
         "ffmpeg", "-y", "-f", "concat", "-safe", "0",
@@ -286,12 +305,22 @@ def assemble_segments(segs: list[Path], tmpdir: Path) -> Path:
 
 def mix_music(video: Path, music: Path, vol: float, tmpdir: Path) -> Path:
     out = tmpdir / "with_music.mp4"
+    video_dur = ffprobe_duration(video)
+    music_dur = ffprobe_duration(music)
+
+    if music_dur < video_dur and music_dur > 0:
+        # loop music to cover video duration; compute exact number of loops
+        loops = int(video_dur / music_dur) + 2
+        loop_filter = f"[1:a]volume={vol},aloop=loop={loops}:size={int(music_dur)}"
+    else:
+        loop_filter = f"[1:a]volume={vol}"
+
     run([
         "ffmpeg", "-y",
         "-i", str(video),
         "-i", str(music),
         "-filter_complex",
-        f"[1:a]volume={vol},aloop=loop=-1:size=2e9[m];[0:a][m]amix=inputs=2:duration=first:dropout_transition=3[a]",
+        f"{loop_filter}[m];[0:a][m]amix=inputs=2:duration=first:dropout_transition=3[a]",
         "-map", "0:v", "-map", "[a]",
         "-c:v", "copy",
         *ENCODE_A,
@@ -328,6 +357,12 @@ def main(
 ):
     show_banner()
 
+    # ── tool check ────────────────────────────────────────────────────────────
+    for tool in ("ffmpeg", "ffprobe"):
+        if not shutil.which(tool):
+            console.print(f"[err]✗ {tool} not found in PATH[/err]")
+            raise typer.Exit(1)
+
     # ── validation ────────────────────────────────────────────────────────────
     errors = []
     if not media_dir.is_dir():
@@ -340,12 +375,6 @@ def main(
         for e in errors:
             console.print(f"[err]✗ {e}[/err]")
         raise typer.Exit(1)
-
-    for tool in ("ffmpeg", "ffprobe"):
-        if not shutil.which(tool):
-            console.print(f"[err]✗ {tool} not found in PATH[/err]")
-            raise typer.Exit(1)
-
     # ── stage 1: scan ─────────────────────────────────────────────────────────
     stage_header("SCAN  ·  inventorying media")
     images, videos = scan_media(media_dir)
